@@ -1,0 +1,11 @@
+[package]
+name = "virtual-ip-webcam"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+adw = { package = "libadwaita", version = "0.9", features = ["v1_4"] }
+gst = { package = "gstreamer", version = "0.25" }
+
+[profile.dev]
+debug = 0

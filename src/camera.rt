@@ -1,0 +1,121 @@
+// The GTK host passes individual arguments. Only validated numeric values
+// and fixed tokens enter the GStreamer description. The URL travels separately.
+use std::{env, fs};
+use std::process::ExitCode;
+
+const DEFAULTS: &str = "192.168.0.20\n8080\n/video\n1280x720\n30\n0\noff\n/dev/video10";
+const RESOLUTIONS: &str = "640x480 854x480 1280x720 1920x1080 2560x1440 3840x2160";
+const DRIVER_HELP: &str = "Select a v4l2loopback device. To create one, run sudo modprobe v4l2loopback video_nr=10 card_label=IP-Webcam exclusive_caps=1";
+
+#[derive(Drop)]
+struct Camera {
+    url: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    rotation: String,
+    mirror: bool,
+    device: String,
+}
+
+fn number(text: &str, max: u32) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = text.parse::<u32>().ok()?;
+    if n <= max { Some(n) } else { None }
+}
+
+fn parse(fields: &[&str]) -> Result<Camera, &'static str> {
+    if fields.len() != 8 { return Err("Missing camera settings."); }
+    let host = fields[0];
+    if host.split('.').count() != 4 ||
+        !host.split('.').all(|part| number(part, 255).is_some() &&
+            (part.len() == 1 || !part.starts_with("0"))) {
+        return Err("Enter an IPv4 address such as 192.168.0.20.");
+    }
+    let port = number(fields[1], 65535).unwrap_or(0);
+    if port == 0 { return Err("Port must be between 1 and 65535."); }
+    let path = fields[2];
+    if !path.starts_with("/") || !path.bytes().all(|c| c.is_ascii_graphic()) ||
+        path.contains("#") {
+        return Err("Use a stream path starting with / and encode spaces as %20.");
+    }
+    let size = fields[3];
+    if !RESOLUTIONS.split(' ').any(|r| r == size) { return Err("Unknown resolution."); }
+    let (w, h) = size.split_once('x').unwrap();
+    let fps = number(fields[4], 60).unwrap_or(0);
+    if fps == 0 { return Err("Frame rate must be between 1 and 60."); }
+    let rotation = match fields[5] {
+        "0" => "identity", "90" => "90r", "180" => "180", "270" => "90l",
+        _ => return Err("Invalid rotation."),
+    };
+    let mirror = match fields[6] {
+        "on" => true, "off" => false, _ => return Err("Invalid mirror setting."),
+    };
+    let device = fields[7];
+    if number(device.strip_prefix("/dev/video").unwrap_or(""), 255).is_none() {
+        return Err("Use a device name such as /dev/video10.");
+    }
+    Ok(Camera {
+        url: format!("http://{}:{}{}", host, port, path),
+        width: w.parse().unwrap(), height: h.parse().unwrap(), fps,
+        rotation: rotation.to_string(), mirror, device: device.to_string(),
+    })
+}
+
+fn loopback(device: &str) -> bool {
+    let name = device.strip_prefix("/dev/").unwrap();
+    let root = format!("/sys/devices/virtual/video4linux/{}", name);
+    fs::exists(format!("{}/format", root)).unwrap_or(false) &&
+        fs::exists(format!("{}/max_openers", root)).unwrap_or(false)
+}
+
+fn pipeline(camera: &Camera, output: bool) -> String {
+    let flip = if camera.mirror { "horiz" } else { "identity" };
+    let mut plan = format!("souphttpsrc name=source is-live=true do-timestamp=true timeout=5 retries=0 ! multipartdemux ! jpegdec ! videoflip video-direction={} ! videoflip video-direction={} ! videorate ! videoscale add-borders=true ! videoconvert ! video/x-raw,format=YUY2,width={},height={},pixel-aspect-ratio=1/1,framerate={}/1 ! ",
+        camera.rotation, flip, camera.width, camera.height, camera.fps);
+    if output {
+        plan.push_str(&format!("tee name=split split. ! queue ! v4l2sink device={} sync=false split. ! ", camera.device));
+    }
+    plan.push_str("queue leaky=downstream max-size-buffers=2 ! videoconvert ! gdkpixbufsink name=preview post-messages=false sync=false");
+    plan
+}
+
+fn run(args: &[String]) -> Result<(), &'static str> {
+    if args.len() < 3 { return Err("Expected action and settings file."); }
+    let action = args[1].as_str();
+    let file = args[2].as_str();
+    if action == "load" {
+        let saved = fs::read_to_string(file).unwrap_or_default();
+        let fields: Vec<&str> = saved.lines().collect();
+        println!("{}", RESOLUTIONS);
+        if parse(&fields).is_ok() { println!("{}", saved); }
+        else { println!("{}", DEFAULTS); }
+        return Ok(());
+    }
+    let fields: Vec<&str> = args.iter().skip(3).map(|s| s.as_str()).collect();
+    let camera = parse(&fields)?;
+    match action {
+        "save" => {
+            let tmp = format!("{}.tmp", file);
+            fs::write(tmp.as_str(), fields.join("\n")).map_err(|_| "Cannot write settings.")?;
+            fs::rename(tmp.as_str(), file).map_err(|_| "Cannot replace settings.")?;
+        }
+        "preview" | "start" => {
+            if action == "start" && !loopback(&camera.device) { return Err(DRIVER_HELP); }
+            println!("{}", camera.url);
+            println!("{}", pipeline(&camera, action == "start"));
+        }
+        _ => return Err("Unknown action."),
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => { eprintln!("{}", message); ExitCode::FAILURE }
+    }
+}
