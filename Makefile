@@ -12,3 +12,8 @@ test:
 
 test-live:
 	cargo test --locked -- --include-ignored
+
+.PHONY: deb
+deb:
+	cargo build --locked --release
+	./debian/package "$$TAG"

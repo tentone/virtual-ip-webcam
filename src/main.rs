@@ -1,3 +1,4 @@
+mod loopback;
 mod settings;
 mod stream;
 use settings::{SIZES, Settings};
@@ -135,8 +136,35 @@ impl Camera {
         self.active(false);
     }
 
-    fn play(self: &Rc<Self>, share: bool) -> Result<(), String> {
+    fn start(self: &Rc<Self>, share: bool) -> Result<(), String> {
         let settings = self.form.settings()?;
+        if !share {
+            return self.play(settings, false);
+        }
+        self.prepare_webcam(settings, loopback::ensure);
+        Ok(())
+    }
+
+    fn prepare_webcam(self: &Rc<Self>, settings: Settings, ensure: fn(&str) -> Result<(), String>) {
+        self.active(true);
+        self.stop.set_sensitive(false);
+        self.status
+            .set_text("Preparing webcam… Allow the driver to load if prompted.");
+        let weak = Rc::downgrade(self);
+        let device = settings.device.clone();
+        glib::spawn_future_local(async move {
+            let result = gtk::gio::spawn_blocking(move || ensure(&device))
+                .await
+                .unwrap_or_else(|_| Err("Webcam setup failed.".into()));
+            if let Some(camera) = weak.upgrade() {
+                if let Err(error) = result.and_then(|_| camera.play(settings, true)) {
+                    camera.stop(&error);
+                }
+            }
+        });
+    }
+
+    fn play(self: &Rc<Self>, settings: Settings, share: bool) -> Result<(), String> {
         self.stream.replace(Some(Stream::open(&settings, share)?));
         self.active(true);
         self.status.set_text("Connecting…");
@@ -258,7 +286,7 @@ fn window(app: &adw::Application, config: PathBuf) -> (adw::ApplicationWindow, R
         let weak = Rc::downgrade(&camera);
         button.connect_clicked(move |_| {
             if let Some(camera) = weak.upgrade() {
-                if let Err(error) = camera.play(share) {
+                if let Err(error) = camera.start(share) {
                     camera.status.set_text(&error);
                 }
             }
@@ -333,6 +361,16 @@ mod tests {
         app.register(None::<&gtk::gio::Cancellable>).unwrap();
         let config = settings();
         let (win, camera) = window(&app, config.clone());
+        camera.prepare_webcam(camera.form.settings().unwrap(), |_| Err("Cancelled".into()));
+        assert!(!camera.preview.is_sensitive());
+        let start = Instant::now();
+        while !camera.preview.is_sensitive() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            glib::MainContext::default().iteration(false);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(camera.status.text(), "Cancelled");
+        assert!(camera.start.is_sensitive() && camera.stream.borrow().is_none());
         for (rotation, index, width, height) in [(0, 2, 1280, 720), (1, 0, 640, 480)] {
             camera.form.rotation.set_selected(rotation);
             camera.form.mirror.set_active(rotation == 1);

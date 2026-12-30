@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+name=virtual-ip-webcam
+arch=$(dpkg --print-architecture)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+tag=${1:-}
+if [[ $tag =~ ^v?([0-9]+(\.[0-9]+)*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+    # Debian sorts a tilde before the final release.
+    version=${tag#v}
+    version=${version/-/\~}
+elif [[ -n $tag ]]; then
+    version="$version+git$(git rev-parse --short HEAD)"
+fi
+dpkg --validate-version "$version"
+mkdir -p target/debian
+work=$(mktemp -d target/debian/tmp.XXXXXXXX)
+trap 'rm -r -- "$work"' EXIT
+root="$work/$name"
+binary="$root/usr/bin/$name"
+install -Dm755 "target/release/$name" "$binary"
+strip --strip-unneeded "$binary"
+install -Dm644 debian/*.desktop -t "$root/usr/share/applications"
+mkdir -p "$root/DEBIAN"
+
+cat > "$work/changelog" <<CHANGELOG
+$name ($version) unstable; urgency=medium
+
+  * Package $version.
+
+ -- Virtual IP Webcam maintainers <tentone@users.noreply.github.com>  $(date -R)
+CHANGELOG
+dpkg-shlibdeps -T"$work/substvars" "$binary"
+dpkg-gencontrol -P"$root" -l"$work/changelog" -T"$work/substvars" -f"$work/files"
+deb="target/debian/${name}_${version}_${arch}.deb"
+dpkg-deb --build --root-owner-group "$root" "$deb"
+dpkg-deb --info "$deb"

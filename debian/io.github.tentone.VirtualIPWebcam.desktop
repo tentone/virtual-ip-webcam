@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Virtual IP Webcam
+Comment=Use an HTTP MJPEG camera as a webcam
+Exec=virtual-ip-webcam
+Icon=camera-video-symbolic
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=Camera;MJPEG;V4L2;

@@ -1,7 +1,6 @@
 use crate::settings::{SIZES, Settings};
 use adw::gtk::gdk_pixbuf::Pixbuf;
 use gst::prelude::*;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn pipeline(settings: &Settings, share: bool) -> String {
@@ -24,17 +23,6 @@ fn pipeline(settings: &Settings, share: bool) -> String {
     )
 }
 
-fn check_loopback(device: &str) -> Result<(), String> {
-    let name = device.strip_prefix("/dev/").ok_or("Invalid device")?;
-    let root = Path::new("/sys/devices/virtual/video4linux").join(name);
-    if !root.join("format").exists() || !root.join("max_openers").exists() {
-        return Err(format!(
-            "{device} is not a loopback device. Load v4l2loopback or choose another device."
-        ));
-    }
-    Ok(())
-}
-
 pub struct Stream {
     pipeline: gst::Pipeline,
     bus: gst::Bus,
@@ -44,9 +32,6 @@ pub struct Stream {
 
 impl Stream {
     pub fn open(settings: &Settings, share: bool) -> Result<Self, String> {
-        if share {
-            check_loopback(&settings.device)?;
-        }
         let pipeline = gst::parse::launch(&pipeline(settings, share))
             .map_err(|e| e.to_string())?
             .downcast::<gst::Pipeline>()
@@ -133,6 +118,5 @@ mod tests {
             assert!(graph.by_name("preview").is_some());
             assert_eq!(graph.by_name("webcam").is_some(), share);
         }
-        assert!(check_loopback("/dev/null").is_err());
     }
 }
