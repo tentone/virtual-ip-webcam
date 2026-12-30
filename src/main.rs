@@ -1,4 +1,6 @@
+mod settings;
 mod stream;
+use settings::{SIZES, Settings};
 
 use adw::{
     glib,
@@ -7,35 +9,11 @@ use adw::{
 };
 use std::{
     cell::RefCell,
-    fs,
     path::{Path, PathBuf},
-    process::Command,
     rc::Rc,
     time::Duration,
 };
 use stream::Stream;
-
-fn controller(config: &Path, action: &str, fields: &[String]) -> Result<Vec<String>, String> {
-    #[cfg(test)]
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("build/camera");
-    #[cfg(not(test))]
-    let path = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name("camera");
-    let reply = Command::new(path)
-        .arg(action)
-        .arg(config)
-        .args(fields)
-        .output()
-        .map_err(|e| format!("Cannot run Rattle controller: {e}"))?;
-    if !reply.status.success() {
-        return Err(String::from_utf8_lossy(&reply.stderr).trim().to_owned());
-    }
-    Ok(String::from_utf8_lossy(&reply.stdout)
-        .lines()
-        .map(str::to_owned)
-        .collect())
-}
 
 fn entry(title: &str, value: &str) -> adw::EntryRow {
     adw::EntryRow::builder().title(title).text(value).build()
@@ -62,38 +40,28 @@ struct Form {
 }
 
 impl Form {
-    fn load(config: &Path) -> Result<Self, String> {
-        let settings = controller(config, "load", &[])?;
-        let [sizes, host, port, path, size, fps, rotation, mirror, device] = settings.as_slice()
-        else {
-            return Err("Invalid settings response".into());
-        };
-        let choices: Vec<_> = sizes.split_whitespace().collect();
-        let index = choices
-            .iter()
-            .position(|v| v == size)
-            .ok_or("Unknown resolution")?;
+    fn load(config: &Path) -> Self {
+        let saved = Settings::load(config);
         let form = Self {
             panel: gtk::Box::new(gtk::Orientation::Vertical, 20),
-            host: entry("IP address", host),
-            port: entry("Port", port),
-            path: entry("MJPEG stream path", path),
-            size: combo("Resolution", &choices, index),
+            host: entry("IP address", &saved.host.to_string()),
+            port: entry("Port", &saved.port.to_string()),
+            path: entry("MJPEG stream path", &saved.path),
+            size: combo("Resolution", &SIZES, saved.size),
             rate: adw::SpinRow::with_range(1., 60., 1.),
             rotation: combo(
                 "Rotate clockwise",
                 &["0°", "90°", "180°", "270°"],
-                rotation.parse::<usize>().map_err(|_| "Invalid rotation")? / 90,
+                saved.rotation,
             ),
             mirror: adw::SwitchRow::builder()
                 .title("Mirror horizontally")
-                .active(mirror == "on")
+                .active(saved.mirror)
                 .build(),
-            device: entry("Loopback device", device),
+            device: entry("Loopback device", &saved.device),
         };
         form.rate.set_title("Frames per second");
-        form.rate
-            .set_value(fps.parse().map_err(|_| "Invalid frame rate")?);
+        form.rate.set_value(saved.fps.into());
         form.panel.set_width_request(330);
         let source = adw::PreferencesGroup::builder()
             .title("HTTP camera")
@@ -111,25 +79,20 @@ impl Form {
         output.add(&form.rotation);
         output.add(&form.mirror);
         form.panel.append(&output);
-        Ok(form)
+        form
     }
 
-    fn fields(&self) -> Vec<String> {
-        let size = self
-            .size
-            .selected_item()
-            .and_downcast::<gtk::StringObject>()
-            .unwrap();
-        vec![
-            self.host.text().trim().into(),
-            self.port.text().trim().into(),
-            self.path.text().trim().into(),
-            size.string().into(),
-            self.rate.value().round().to_string(),
-            (self.rotation.selected() * 90).to_string(),
-            if self.mirror.is_active() { "on" } else { "off" }.into(),
-            self.device.text().trim().into(),
-        ]
+    fn settings(&self) -> Result<Settings, &'static str> {
+        Settings::parse(&[
+            self.host.text().trim(),
+            self.port.text().trim(),
+            self.path.text().trim(),
+            SIZES[self.size.selected() as usize],
+            &self.rate.value().round().to_string(),
+            &(self.rotation.selected() * 90).to_string(),
+            if self.mirror.is_active() { "on" } else { "off" },
+            self.device.text().trim(),
+        ])
     }
 }
 
@@ -148,9 +111,10 @@ struct Camera {
 
 impl Camera {
     fn save(&self) -> Result<(), String> {
-        fs::create_dir_all(self.config.parent().unwrap()).map_err(|e| e.to_string())?;
-        controller(&self.config, "save", &self.form.fields())?;
-        Ok(())
+        self.form
+            .settings()?
+            .save(&self.config)
+            .map_err(|e| e.to_string())
     }
 
     fn active(&self, active: bool) {
@@ -171,19 +135,15 @@ impl Camera {
         self.active(false);
     }
 
-    fn play(self: &Rc<Self>, action: &str) -> Result<(), String> {
-        let fields = self.form.fields();
-        let plan = controller(&self.config, action, &fields)?;
-        let [url, description] = plan.as_slice() else {
-            return Err("Invalid pipeline response".into());
-        };
-        self.stream.replace(Some(Stream::open(url, description)?));
+    fn play(self: &Rc<Self>, share: bool) -> Result<(), String> {
+        let settings = self.form.settings()?;
+        self.stream.replace(Some(Stream::open(&settings, share)?));
         self.active(true);
         self.status.set_text("Connecting…");
-        let label = if action == "preview" {
+        let label = if !share {
             "Preview only".into()
         } else {
-            format!("Sharing on {}", fields[7])
+            format!("Sharing on {}", settings.device)
         };
         let weak = Rc::downgrade(self);
         let timer = glib::timeout_add_local(Duration::from_millis(50), move || {
@@ -215,11 +175,8 @@ impl Camera {
     }
 }
 
-fn window(
-    app: &adw::Application,
-    config: PathBuf,
-) -> Result<(adw::ApplicationWindow, Rc<Camera>), String> {
-    let form = Form::load(&config)?;
+fn window(app: &adw::Application, config: PathBuf) -> (adw::ApplicationWindow, Rc<Camera>) {
+    let form = Form::load(&config);
     let layout = adw::ToolbarView::new();
     let toast = adw::ToastOverlay::new();
     toast.set_child(Some(&layout));
@@ -227,7 +184,7 @@ fn window(
         .application(app)
         .title("Virtual IP Webcam")
         .default_width(960)
-        .default_height(610)
+        .default_height(660)
         .content(&toast)
         .build();
     let header = adw::HeaderBar::new();
@@ -295,12 +252,13 @@ fn window(
     camera.start.add_css_class("suggested-action");
     camera.stop.add_css_class("destructive-action");
     camera.active(false);
-    for (button, action) in [(&camera.preview, "preview"), (&camera.start, "start")] {
+    gtk::prelude::GtkWindowExt::set_focus(&win, Some(&camera.preview));
+    for (button, share) in [(&camera.preview, false), (&camera.start, true)] {
         buttons.append(button);
         let weak = Rc::downgrade(&camera);
         button.connect_clicked(move |_| {
             if let Some(camera) = weak.upgrade() {
-                if let Err(error) = camera.play(action) {
+                if let Err(error) = camera.play(share) {
                     camera.status.set_text(&error);
                 }
             }
@@ -329,7 +287,7 @@ fn window(
         owner.stop("Stopped");
         glib::Propagation::Proceed
     });
-    Ok((win, camera))
+    (win, camera)
 }
 
 fn main() -> glib::ExitCode {
@@ -342,13 +300,12 @@ fn main() -> glib::ExitCode {
             win.present();
             return;
         }
-        match window(
+        window(
             app,
             glib::user_config_dir().join("virtual-ip-webcam/settings"),
-        ) {
-            Ok((win, _)) => win.present(),
-            Err(err) => eprintln!("{err}"),
-        }
+        )
+        .0
+        .present();
     });
     app.run()
 }
@@ -356,69 +313,13 @@ fn main() -> glib::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{thread, time::Instant};
+    use std::{fs, thread, time::Instant};
 
     fn settings() -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("virtual-ip-webcam-{}", glib::uuid_string_random()));
         fs::create_dir(&dir).unwrap();
         dir.join("settings")
-    }
-
-    #[test]
-    fn settings_and_plan() {
-        let config = settings();
-        let defaults = controller(&config, "load", &[]).unwrap();
-        assert_eq!(defaults[1], "192.168.0.20");
-        let fields = [
-            "10.0.0.1",
-            "80",
-            "/stream?cam=1",
-            "640x480",
-            "15",
-            "90",
-            "on",
-            "/dev/video4",
-        ]
-        .map(String::from);
-        controller(&config, "save", &fields).unwrap();
-        assert_eq!(&controller(&config, "load", &[]).unwrap()[1..], fields);
-        let plan = controller(&config, "preview", &fields).unwrap();
-        assert_eq!(plan[0], "http://10.0.0.1:80/stream?cam=1");
-        for token in [
-            "width=640",
-            "height=480",
-            "framerate=15/1",
-            "direction=90r",
-            "direction=horiz",
-        ] {
-            assert!(plan[1].contains(token));
-        }
-        assert!(!plan[1].contains("v4l2sink"));
-        for (i, bad) in [
-            "256.1.1.2",
-            "65536",
-            "/stream ! sink",
-            "0x0",
-            "0",
-            "91",
-            "yes",
-            "/dev/null",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let mut invalid = fields.clone();
-            invalid[i] = bad.to_string();
-            assert!(controller(&config, "save", &invalid).is_err());
-        }
-        assert_eq!(&controller(&config, "load", &[]).unwrap()[1..], fields);
-        fs::write(&config, "invalid").unwrap();
-        assert_eq!(controller(&config, "load", &[]).unwrap(), defaults);
-        if !Path::new("/sys/devices/virtual/video4linux/video10/max_openers").exists() {
-            assert!(controller(&config, "start", &defaults[1..]).is_err());
-        }
-        fs::remove_dir_all(config.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -431,13 +332,13 @@ mod tests {
             .build();
         app.register(None::<&gtk::gio::Cancellable>).unwrap();
         let config = settings();
-        let (win, camera) = window(&app, config.clone()).unwrap();
+        let (win, camera) = window(&app, config.clone());
         for (rotation, index, width, height) in [(0, 2, 1280, 720), (1, 0, 640, 480)] {
             camera.form.rotation.set_selected(rotation);
             camera.form.mirror.set_active(rotation == 1);
             camera.form.size.set_selected(index);
             camera.save().unwrap();
-            assert_eq!(Form::load(&config).unwrap().fields(), camera.form.fields());
+            assert_eq!(Settings::load(&config), camera.form.settings().unwrap());
             camera.preview.emit_clicked();
             let start = Instant::now();
             while camera.picture.paintable().is_none() {
