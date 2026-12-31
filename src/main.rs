@@ -1,3 +1,4 @@
+mod demand;
 mod desktop;
 mod loopback;
 mod settings;
