@@ -3,7 +3,7 @@ use adw::gtk::gdk_pixbuf::Pixbuf;
 use gst::prelude::*;
 use std::time::{Duration, Instant};
 
-fn pipeline(settings: &Settings, share: bool) -> String {
+fn pipeline(settings: &Settings, share: bool, pipewire: bool) -> String {
     let (width, height) = SIZES[settings.size].split_once('x').unwrap();
     let rotation = ["identity", "90r", "180", "90l"][settings.rotation];
     let mirror = if settings.mirror { "horiz" } else { "identity" };
@@ -13,12 +13,21 @@ fn pipeline(settings: &Settings, share: bool) -> String {
     } else {
         ""
     };
+    // WirePlumber can discover an output-only loopback before its writer starts
+    // and never publish a capture node. Also expose a native camera source.
+    let source = if share && pipewire {
+        "queue leaky=downstream max-size-buffers=2 ! videoconvert ! video/x-raw,format=I420 ! \
+         pipewiresink name=pw mode=provide sync=false async=false \
+         stream-properties=\"props,media.class=Video/Source,media.type=Video,media.category=Capture,media.role=Camera,node.name=virtual-ip-webcam,node.description=IP-Webcam\" split. !"
+    } else {
+        ""
+    };
     format!(
         "souphttpsrc name=source is-live=true do-timestamp=true timeout=5 retries=0 ! \
         multipartdemux ! jpegdec ! videoflip video-direction={rotation} ! \
         videoflip video-direction={mirror} ! videorate ! videoscale add-borders=true ! \
         videoconvert ! video/x-raw,format=YUY2,width={width},height={height},pixel-aspect-ratio=1/1,framerate={fps}/1 ! \
-        {output} queue leaky=downstream max-size-buffers=2 ! videoconvert ! \
+        {output} {source} queue leaky=downstream max-size-buffers=2 ! videoconvert ! \
         gdkpixbufsink name=preview post-messages=false sync=false"
     )
 }
@@ -32,10 +41,20 @@ pub struct Stream {
 
 impl Stream {
     pub fn open(settings: &Settings, share: bool) -> Result<Self, String> {
-        let pipeline = gst::parse::launch(&pipeline(settings, share))
+        let pipewire = share
+            && adw::glib::user_runtime_dir().join("pipewire-0").exists()
+            && gst::ElementFactory::find("pipewiresink").is_some();
+        let pipeline = gst::parse::launch(&pipeline(settings, share, pipewire))
             .map_err(|e| e.to_string())?
             .downcast::<gst::Pipeline>()
             .map_err(|_| "Expected a pipeline")?;
+        // A consumer may attach long after startup. Do not retain buffers
+        // from the sink's pool while the PipeWire source is suspended.
+        if let Some(sink) = pipeline.by_name("pw")
+            && sink.find_property("use-bufferpool").is_some()
+        {
+            sink.set_property("use-bufferpool", false);
+        }
         pipeline
             .by_name("source")
             .ok_or("Missing source")?
@@ -99,8 +118,11 @@ mod tests {
             "/dev/video4",
         ])
         .unwrap();
-        for share in [false, true] {
-            let plan = pipeline(&settings, share);
+        for (share, pw) in [(false, false), (true, false), (true, true)] {
+            if pw && gst::ElementFactory::find("pipewiresink").is_none() {
+                continue;
+            }
+            let plan = pipeline(&settings, share, pw);
             for token in [
                 "width=640",
                 "height=480",
@@ -117,6 +139,7 @@ mod tests {
                 .unwrap();
             assert!(graph.by_name("preview").is_some());
             assert_eq!(graph.by_name("webcam").is_some(), share);
+            assert_eq!(graph.by_name("pw").is_some(), pw);
         }
     }
 }

@@ -1,3 +1,4 @@
+mod desktop;
 mod loopback;
 mod settings;
 mod stream;
@@ -132,8 +133,8 @@ impl Camera {
         self.stream.take();
         self.picture.set_paintable(None::<&gdk::Paintable>);
         self.screen.set_visible_child_name("idle");
-        self.status.set_text(message);
         self.active(false);
+        self.status.set_text(message);
     }
 
     fn start(self: &Rc<Self>, share: bool) -> Result<(), String> {
@@ -156,10 +157,10 @@ impl Camera {
             let result = gtk::gio::spawn_blocking(move || ensure(&device))
                 .await
                 .unwrap_or_else(|_| Err("Webcam setup failed.".into()));
-            if let Some(camera) = weak.upgrade() {
-                if let Err(error) = result.and_then(|_| camera.play(settings, true)) {
-                    camera.stop(&error);
-                }
+            if let Some(camera) = weak.upgrade()
+                && let Err(error) = result.and_then(|_| camera.play(settings, true))
+            {
+                camera.stop(&error);
             }
         });
     }
@@ -185,9 +186,11 @@ impl Camera {
                         camera.screen.set_visible_child_name("video");
                         camera.status.set_text(&label);
                     }
-                    camera
-                        .picture
-                        .set_paintable(Some(&gdk::Texture::for_pixbuf(&frame)));
+                    if camera.picture.is_mapped() {
+                        camera
+                            .picture
+                            .set_paintable(Some(&gdk::Texture::for_pixbuf(&frame)));
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -203,7 +206,7 @@ impl Camera {
     }
 }
 
-fn window(app: &adw::Application, config: PathBuf) -> (adw::ApplicationWindow, Rc<Camera>) {
+fn window(app: &adw::Application, config: PathBuf) -> (adw::ApplicationWindow, Rc<Camera>, bool) {
     let form = Form::load(&config);
     let layout = adw::ToolbarView::new();
     let toast = adw::ToastOverlay::new();
@@ -212,12 +215,16 @@ fn window(app: &adw::Application, config: PathBuf) -> (adw::ApplicationWindow, R
         .application(app)
         .title("Virtual IP Webcam")
         .default_width(960)
-        .default_height(660)
+        .default_height(725)
         .content(&toast)
         .build();
     let header = adw::HeaderBar::new();
     let save = gtk::Button::with_label("Save settings");
     header.pack_start(&save);
+    let hide = gtk::Button::from_icon_name("window-minimize-symbolic");
+    hide.set_tooltip_text(Some("Minimize to tray"));
+    hide.set_visible(false);
+    header.pack_end(&hide);
     layout.add_top_bar(&header);
 
     let body = gtk::Box::builder()
@@ -228,11 +235,16 @@ fn window(app: &adw::Application, config: PathBuf) -> (adw::ApplicationWindow, R
         .margin_bottom(24)
         .build();
     layout.set_content(Some(&body));
+    let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 16);
+    sidebar.append(&form.panel);
+    let startup = adw::PreferencesGroup::new();
+    startup.add(&desktop::login_switch(&toast));
+    sidebar.append(&startup);
     body.append(
         &gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_width(true)
-            .child(&form.panel)
+            .child(&sidebar)
             .build(),
     );
     let monitor = gtk::Box::new(gtk::Orientation::Vertical, 16);
@@ -285,10 +297,10 @@ fn window(app: &adw::Application, config: PathBuf) -> (adw::ApplicationWindow, R
         buttons.append(button);
         let weak = Rc::downgrade(&camera);
         button.connect_clicked(move |_| {
-            if let Some(camera) = weak.upgrade() {
-                if let Err(error) = camera.start(share) {
-                    camera.status.set_text(&error);
-                }
+            if let Some(camera) = weak.upgrade()
+                && let Err(error) = camera.start(share)
+            {
+                camera.status.set_text(&error);
             }
         });
     }
@@ -310,32 +322,57 @@ fn window(app: &adw::Application, config: PathBuf) -> (adw::ApplicationWindow, R
             overlay.add_toast(adw::Toast::new(&msg));
         }
     });
+    let tray =
+        app.application_id().as_deref() == Some(desktop::ID) && desktop::attach(app, &win, &camera);
+    if tray {
+        header.set_decoration_layout(Some(":maximize,close"));
+        hide.set_visible(true);
+        let window = win.downgrade();
+        hide.connect_clicked(move |_| {
+            if let Some(win) = window.upgrade() {
+                win.hide();
+            }
+        });
+    }
     let owner = camera.clone();
-    win.connect_close_request(move |_| {
+    win.connect_close_request(move |win| {
+        if tray {
+            win.hide();
+            return glib::Propagation::Stop;
+        }
         owner.stop("Stopped");
         glib::Propagation::Proceed
     });
-    (win, camera)
+    (win, camera, tray)
 }
 
 fn main() -> glib::ExitCode {
     gst::init().expect("GStreamer initialization failed");
     let app = adw::Application::builder()
-        .application_id("io.github.tentone.VirtualIPWebcam")
+        .application_id(desktop::ID)
         .build();
-    app.connect_activate(|app| {
-        if let Some(win) = app.active_window() {
+    let background = std::env::args_os().any(|arg| arg == "--background");
+    app.connect_activate(move |app| {
+        if let Some(win) = app.windows().first() {
             win.present();
             return;
         }
-        window(
+        let (win, camera, tray) = window(
             app,
             glib::user_config_dir().join("virtual-ip-webcam/settings"),
-        )
-        .0
-        .present();
+        );
+        if !background || !tray {
+            win.present();
+        }
+        if background {
+            camera.start.emit_clicked();
+        }
     });
-    app.run()
+    app.run_with_args(
+        &std::env::args()
+            .filter(|arg| arg != "--background")
+            .collect::<Vec<_>>(),
+    )
 }
 
 #[cfg(test)]
@@ -360,7 +397,8 @@ mod tests {
             .build();
         app.register(None::<&gtk::gio::Cancellable>).unwrap();
         let config = settings();
-        let (win, camera) = window(&app, config.clone());
+        let (win, camera, _) = window(&app, config.clone());
+        win.present();
         camera.prepare_webcam(camera.form.settings().unwrap(), |_| Err("Cancelled".into()));
         assert!(!camera.preview.is_sensitive());
         let start = Instant::now();
