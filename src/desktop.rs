@@ -45,7 +45,7 @@ fn startup(enable: bool) -> io::Result<()> {
 pub fn login_switch(overlay: &adw::ToastOverlay) -> adw::SwitchRow {
     let row = adw::SwitchRow::builder()
         .title("Start webcam at login")
-        .subtitle("Stream saved settings in the background")
+        .subtitle("Keep the webcam ready until an app uses it")
         .active(startup_path().exists())
         .build();
     let toast = overlay.downgrade();

@@ -8,7 +8,7 @@ Package: virtual-ip-webcam
 Architecture: any
 Depends: ${shlibs:Depends}, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, kmod, pkexec
 Recommends: gstreamer1.0-pipewire
-Suggests: v4l2loopback-dkms
+Suggests: v4l2loopback-dkms, gstreamer1.0-plugins-bad
 Description: Use an HTTP MJPEG camera as a Linux webcam
  Preview an IP camera, adjust its resolution and frame rate, and stream
  it to a virtual video device using v4l2loopback.

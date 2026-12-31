@@ -10,7 +10,7 @@ pub const SIZES: [&str; 6] = [
 ];
 const DEFAULTS: &str = "192.168.0.20\n8080\n/video\n1280x720\n30\n0\noff\n/dev/video10";
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub host: Ipv4Addr,
     pub port: NonZeroU16,
@@ -20,6 +20,12 @@ pub struct Settings {
     pub rotation: usize,
     pub mirror: bool,
     pub device: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self::parse(&DEFAULTS.lines().collect::<Vec<_>>()).unwrap()
+    }
 }
 
 impl Settings {
@@ -78,8 +84,7 @@ impl Settings {
 
     pub fn load(file: &Path) -> Self {
         let saved = fs::read_to_string(file).unwrap_or_default();
-        Self::parse(&saved.lines().collect::<Vec<_>>())
-            .unwrap_or_else(|_| Self::parse(&DEFAULTS.lines().collect::<Vec<_>>()).unwrap())
+        Self::parse(&saved.lines().collect::<Vec<_>>()).unwrap_or_default()
     }
 
     pub fn save(&self, file: &Path) -> io::Result<()> {

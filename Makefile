@@ -11,7 +11,7 @@ test:
 	cargo test --locked
 
 test-live:
-	cargo test --locked -- --include-ignored
+	cargo test --locked live_preview -- --ignored
 
 .PHONY: deb
 deb:

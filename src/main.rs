@@ -169,23 +169,31 @@ impl Camera {
     fn play(self: &Rc<Self>, settings: Settings, share: bool) -> Result<(), String> {
         self.stream.replace(Some(Stream::open(&settings, share)?));
         self.active(true);
-        self.status.set_text("Connecting…");
-        let label = if !share {
-            "Preview only".into()
+        let standby = if share { "ready" } else { "idle" };
+        self.screen.set_visible_child_name(standby);
+        self.status.set_text(if share {
+            "Preparing camera…"
         } else {
-            format!("Sharing on {}", settings.device)
-        };
+            "Connecting…"
+        });
         let weak = Rc::downgrade(self);
         let timer = glib::timeout_add_local(Duration::from_millis(50), move || {
             let Some(camera) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            let result = camera.stream.borrow().as_ref().unwrap().frame();
+            let result = {
+                let mut stream = camera.stream.borrow_mut();
+                let stream = stream.as_mut().unwrap();
+                let frame = stream.frame(camera.screen.is_mapped());
+                if camera.status.text().as_str() != stream.status {
+                    camera.status.set_text(&stream.status);
+                }
+                frame
+            };
             match result {
                 Ok(Some(frame)) => {
                     if camera.screen.visible_child_name().as_deref() != Some("video") {
                         camera.screen.set_visible_child_name("video");
-                        camera.status.set_text(&label);
                     }
                     if camera.picture.is_mapped() {
                         camera
@@ -193,7 +201,12 @@ impl Camera {
                             .set_paintable(Some(&gdk::Texture::for_pixbuf(&frame)));
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if camera.screen.visible_child_name().as_deref() == Some("video") {
+                        camera.screen.set_visible_child_name(standby);
+                        camera.picture.set_paintable(None::<&gdk::Paintable>);
+                    }
+                }
                 Err(error) => {
                     camera.timer.take();
                     camera.stop(&error);
@@ -259,12 +272,21 @@ fn window(app: &adw::Application, config: PathBuf) -> (adw::ApplicationWindow, R
     screen.add_css_class("card");
     screen.add_named(
         &adw::StatusPage::builder()
+            .icon_name("camera-web-symbolic")
+            .title("Webcam ready")
+            .description("Select IP-Webcam in a video app to start the stream.")
+            .build(),
+        Some("ready"),
+    );
+    screen.add_named(
+        &adw::StatusPage::builder()
             .icon_name("camera-video-symbolic")
             .title("Camera idle")
             .description("Preview the stream before sharing it.")
             .build(),
         Some("idle"),
     );
+    screen.set_visible_child_name("idle");
     let picture = gtk::Picture::new();
     screen.add_named(&picture, Some("video"));
     monitor.append(&screen);
